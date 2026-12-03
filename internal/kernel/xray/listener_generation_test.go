@@ -68,18 +68,31 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer response.Body.Close()
 				body, err := io.ReadAll(response.Body)
+				closeErr := response.Body.Close()
 				if err != nil || !bytes.Equal(body, payload) {
 					t.Fatalf("echo status %d, length %d, error %v", response.StatusCode, len(body), err)
 				}
-				traffic, _, _, err := x.GetUserTraffic(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				if closeErr != nil {
+					t.Fatal(closeErr)
 				}
-				got := traffic[1]
-				if got[0]-last[0] < int64(size) || got[1]-last[1] < int64(size) {
-					t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+				// Xray can account splice traffic after the copy completes, even
+				// though the client has already received the response.
+				deadline := time.Now().Add(2 * time.Second)
+				var got [2]int64
+				for {
+					traffic, _, _, err := x.GetUserTraffic(context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = traffic[1]
+					if got[0]-last[0] >= int64(size) && got[1]-last[1] >= int64(size) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+					}
+					time.Sleep(10 * time.Millisecond)
 				}
 				last = got
 			}
