@@ -45,6 +45,16 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(x.Stop)
+			waitRetired := func(generation *trafficGeneration) {
+				t.Helper()
+				// During SO_REUSEPORT overlap either listener can accept a new socket.
+				// Sample the replacement only after retirement has recorded the old tail.
+				select {
+				case <-generation.done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("old listener did not retire")
+				}
+			}
 
 			var last [2]int64
 			transfer := func(size int) {
@@ -97,18 +107,20 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 				last = got
 			}
 			transfer(16 * 1024)
-			first := x.instance
+			first := x.currentTraffic
 			next := *node
 			next.Host = "fixture.example"
-			if err := x.Reload(&next, users, kernel.TLSCert{}); err != nil || x.instance == first {
+			if err := x.Reload(&next, users, kernel.TLSCert{}); err != nil || x.instance == first.instance {
 				t.Fatalf("config did not replace listener: %v", err)
 			}
+			waitRetired(first)
 			transfer(32 * 1024)
-			second := x.instance
+			second := x.currentTraffic
 			users = []model.UserSpec{{ID: 1, UUID: "replacement"}}
-			if _, _, err := x.UpdateUsers(users); err != nil || x.instance == second {
+			if _, _, err := x.UpdateUsers(users); err != nil || x.instance == second.instance {
 				t.Fatalf("user update did not replace listener: %v", err)
 			}
+			waitRetired(second)
 			transfer(8 * 1024)
 			if got := x.StopAndCollectTraffic()[1]; got != last {
 				t.Fatalf("shutdown counters %v; last sample %v", got, last)
