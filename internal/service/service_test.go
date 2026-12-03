@@ -34,8 +34,8 @@ type fakeKernel struct {
 	deviceLimitFunc func(string) (int, bool)
 }
 
-func (f *fakeKernel) Name() string { return "fake" }
-func (f *fakeKernel) Protocols() []string { return []string{"vless"} }
+func (f *fakeKernel) Name() string                      { return "fake" }
+func (f *fakeKernel) Protocols() []string               { return []string{"vless"} }
 func (f *fakeKernel) Capabilities() kernel.Capabilities { return kernel.Capabilities{} }
 func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
@@ -46,7 +46,12 @@ func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, t
 	f.running = true
 	return nil
 }
-func (f *fakeKernel) Stop() { f.running = false }
+func (f *fakeKernel) StopAndCollectTraffic() map[int][2]int64 {
+	counters, _, _, _ := f.GetUserTraffic(context.Background())
+	f.Stop()
+	return counters
+}
+func (f *fakeKernel) Stop()           { f.running = false }
 func (f *fakeKernel) IsRunning() bool { return f.running }
 func (f *fakeKernel) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
@@ -83,6 +88,7 @@ func (f *fakeKernel) GetUserTraffic(ctx context.Context) (map[int][2]int64, map[
 	_ = ctx
 	return nil, nil, 0, nil
 }
+func (f *fakeKernel) ClientAlive() map[int][]string { return nil }
 func (f *fakeKernel) CloseConnection(ctx context.Context, connID string) error {
 	_, _ = ctx, connID
 	return nil
@@ -92,9 +98,9 @@ func (f *fakeKernel) CloseUserConnections(ctx context.Context, uuid string) erro
 	return nil
 }
 func (f *fakeKernel) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) { f.speedLimitFunc = fn }
-func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) { f.deviceLimitFunc = fn }
-func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string) { _ = users }
-func (f *fakeKernel) ClearGlobalDevices() {}
+func (f *fakeKernel) SetDeviceLimitFunc(fn func(uuid string) (int, bool))  { f.deviceLimitFunc = fn }
+func (f *fakeKernel) UpdateGlobalDevices(users map[int][]string)           { _ = users }
+func (f *fakeKernel) ClearGlobalDevices()                                  {}
 
 func newTestService(k *fakeKernel) *Service {
 	sharedLimiter := limiter.New()
@@ -198,6 +204,37 @@ func TestApplyUserDeltaAddPreparesLimiterBeforeKernelUpdate(t *testing.T) {
 	}
 }
 
+func TestApplyUserDeltaRemoveResolvesIDOnlyPayload(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
+	oldUsers := []model.UserSpec{
+		{ID: 1, UUID: "uuid-keep", SpeedLimit: 4},
+		{ID: 2, UUID: "uuid-remove", SpeedLimit: 8, DeviceLimit: 2},
+	}
+	s.updateUserState(oldUsers)
+
+	k.onRemoveUsers = func(users []model.UserSpec) {
+		if len(users) != 1 {
+			t.Fatalf("RemoveUsers users = %#v, want one user", users)
+		}
+		if got := users[0]; got.ID != 2 || got.UUID != "uuid-remove" || got.SpeedLimit != 8 || got.DeviceLimit != 2 {
+			t.Fatalf("RemoveUsers user = %#v, want complete baseline user", got)
+		}
+	}
+
+	s.applyUserDelta(context.Background(), "remove", []model.UserSpec{{ID: 2}})
+
+	if got := k.removeCalls; got != 1 {
+		t.Fatalf("RemoveUsers call count = %d, want 1", got)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].ID != 1 {
+		t.Fatalf("lastUsers = %#v, want only user 1", s.lastUsers)
+	}
+	if s.speedTracker.GetLimiter("uuid-remove") != nil {
+		t.Fatal("expected removed user's limiter to be deleted")
+	}
+}
 
 func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}

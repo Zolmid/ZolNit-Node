@@ -3,6 +3,7 @@ package panel
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -71,8 +72,8 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
-	Nodes      []MachineNode      `json:"nodes"`
-	BaseConfig MachineBaseConfig  `json:"base_config"`
+	Nodes      []MachineNode     `json:"nodes"`
+	BaseConfig MachineBaseConfig `json:"base_config"`
 }
 
 // MachineBaseConfig holds polling intervals for machine mode.
@@ -257,6 +258,25 @@ type User struct {
 	UUID        string `json:"uuid"`
 	SpeedLimit  int    `json:"speed_limit"`  // Mbps, 0 = unlimited
 	DeviceLimit int    `json:"device_limit"` // max devices, 0 = unlimited
+	// ClientDeviceID is issued by the panel alongside a per-install credential.
+	// It is deliberately not a client-provided label: node code only trusts it
+	// after the credential (UUID) has authenticated the connection.
+	ClientDeviceID string `json:"client_device_id,omitempty"`
+}
+
+var clientDeviceIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (u *User) UnmarshalJSON(data []byte) error {
+	type plain User
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.ClientDeviceID != "" && !clientDeviceIDPattern.MatchString(decoded.ClientDeviceID) {
+		return fmt.Errorf("client_device_id must be lowercase 32-hex")
+	}
+	*u = User(decoded)
+	return nil
 }
 
 type UsersResponse struct {

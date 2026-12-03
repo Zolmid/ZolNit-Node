@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 )
 
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
@@ -333,5 +335,78 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 	want := "stop=8\n0=30-30"
 	if string(cfg.PaddingScheme) != want {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
+	}
+}
+
+func TestReportSendsCredentialQualifiedClientAliveAndEmptyRemoval(t *testing.T) {
+	payloads := make(chan map[string]json.RawMessage, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-ZolNit-Client-Devices"); got != "1" {
+			t.Errorf("capability header = %q", got)
+		}
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		payloads <- payload
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+	c := NewClient(config.PanelConfig{URL: ts.URL, Token: "test", NodeID: 1})
+	if err := c.Report(nil, nil, nil, map[int][]string{9: {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}, &devicereport.Snapshot{BootID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Generation: 1, Sequence: 1, ObservedAtMS: 1}, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string((<-payloads)["client_alive"]); !strings.Contains(got, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("client_alive=%s", got)
+	}
+	// The generation/session ordering identity travels with the same full snapshot.
+	if err := c.Report(nil, nil, nil, map[int][]string{}, &devicereport.Snapshot{BootID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Generation: 1, Sequence: 2, ObservedAtMS: 2}, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string((<-payloads)["client_snapshot"]); !strings.Contains(got, `"generation":1`) || !strings.Contains(got, `"sequence":2`) {
+		t.Fatalf("client_snapshot=%s", got)
+	}
+	if err := c.Report(nil, nil, nil, map[int][]string{}, &devicereport.Snapshot{BootID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Generation: 1, Sequence: 3, ObservedAtMS: 3}, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string((<-payloads)["client_alive"]); got != "{}" {
+		t.Fatalf("empty client removal = %s", got)
+	}
+}
+
+func TestMissingClientReportSessionDoesNotBlockLegacyReport(t *testing.T) {
+	legacy := make(chan map[string]json.RawMessage, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/server/client-report-session":
+			http.NotFound(w, r)
+		case "/api/v2/server/report":
+			var payload map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			legacy <- payload
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	c := NewClient(config.PanelConfig{URL: ts.URL, Token: "test", NodeID: 42})
+	if _, err := c.BeginClientReportSession("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
+		t.Fatal("404 session endpoint unexpectedly succeeded")
+	}
+	if err := c.Report(map[int][2]int64{42: {6, 7}}, map[int][]string{42: {"198.51.100.9"}}, map[int]int{42: 1}, nil, nil, 0, [2]uint64{}, [2]uint64{}, [2]uint64{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	payload := <-legacy
+	if _, ok := payload["client_alive"]; ok {
+		t.Fatalf("legacy fallback must not fabricate custom devices: %s", payload["client_alive"])
+	}
+	if _, ok := payload["traffic"]; !ok {
+		t.Fatal("legacy traffic missing")
+	}
+	if _, ok := payload["alive"]; !ok {
+		t.Fatal("legacy alive IPs missing")
 	}
 }

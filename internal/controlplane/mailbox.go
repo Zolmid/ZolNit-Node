@@ -251,7 +251,7 @@ func applyUserDelta(users *[]model.UserSpec, action string, delta []model.UserSp
 			}
 			filtered = append(filtered, user)
 		}
-		current = append([]model.UserSpec(nil), filtered...)
+		current = append([]model.UserSpec{}, filtered...)
 	default:
 		return false
 	}

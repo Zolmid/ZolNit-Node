@@ -162,3 +162,14 @@ func TestNodeMailboxDeltaFailedApplyNotifies(t *testing.T) {
 		t.Fatal("expected NeedsReconcile for invalid delta action")
 	}
 }
+
+func TestNodeMailboxRemovingLastUserDeliversExplicitEmptySnapshot(t *testing.T) {
+	mb := NewNodeMailbox()
+	mb.SeedBaseline([]model.UserSpec{{ID: 2, UUID: "validation-user"}}, nil)
+	mb.MarkReady()
+	mb.Apply(Event{Type: EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []model.UserSpec{{ID: 2}}})
+	state := mb.DrainIfReady()
+	if !state.HasUsers || state.NeedsReconcile || state.Users == nil || len(state.Users) != 0 {
+		t.Fatalf("last-user removal must deliver a non-nil empty snapshot: %+v", state)
+	}
+}

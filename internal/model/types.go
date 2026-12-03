@@ -78,10 +78,13 @@ type BrutalConfig struct {
 }
 
 type UserSpec struct {
-	ID          int
-	UUID        string
-	SpeedLimit  int
-	DeviceLimit int
+	// ID is the billing/account identity. It is intentionally not unique: a
+	// custom client gets one UUID per install while all its rows share this ID.
+	ID             int
+	UUID           string
+	SpeedLimit     int
+	DeviceLimit    int
+	ClientDeviceID string
 }
 
 func (n *NodeSpec) GetProxyProtocol() bool {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -34,8 +35,12 @@ type Orchestrator struct {
 	cfg    *config.Config
 	client *panel.Client // machine-level client (no node_id)
 
-	mu    sync.Mutex
-	nodes map[int]*nodeHandle // node_id → handle
+	mu         sync.Mutex
+	discoverMu sync.Mutex
+	nodes      map[int]*nodeHandle // node_id → handle
+	wanted     map[int]panel.MachineNode
+	failures   map[int]int
+	retryAt    map[int]time.Time
 
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
@@ -66,6 +71,9 @@ func New(cfg *config.Config) *Orchestrator {
 		cfg:       cfg,
 		client:    panel.NewClient(panelCfg),
 		nodes:     make(map[int]*nodeHandle),
+		wanted:    make(map[int]panel.MachineNode),
+		failures:  make(map[int]int),
+		retryAt:   make(map[int]time.Time),
 		mailboxes: make(map[int]*controlplane.NodeMailbox),
 		statuses:  make(map[int]chan<- controlplane.StatusChange),
 	}
@@ -83,10 +91,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	nlog.Core().Info(fmt.Sprintf("machine %d: discovered %d nodes",
 		o.cfg.Machine.MachineID, len(nodesResp.Nodes)))
 
-	// Start machine-level WS as early as possible so sync.nodes can reach an
-	// empty machine before the first node is attached.
+	o.mu.Lock()
+	for _, n := range nodesResp.Nodes {
+		o.wanted[n.ID] = n
+	}
+	o.mu.Unlock()
+	// Publish the initial inventory before WS can trigger a new discovery.
 	o.tryStartWS(ctx)
-
 	// Start initial nodes.
 	for _, n := range nodesResp.Nodes {
 		o.startNode(ctx, n)
@@ -116,6 +127,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	o.mu.Lock()
+	if o.wanted != nil {
+		if _, ok := o.wanted[mn.ID]; !ok || time.Now().Before(o.retryAt[mn.ID]) || ctx.Err() != nil {
+			o.mu.Unlock()
+			return
+		}
+	}
 	if _, exists := o.nodes[mn.ID]; exists {
 		o.mu.Unlock()
 		return
@@ -124,12 +141,12 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	o.nodes[mn.ID] = &nodeHandle{cancel: cancel, done: done, mailbox: mb}
-	o.mu.Unlock()
-
+	h := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	o.nodes[mn.ID] = h
 	o.eventsMu.Lock()
 	o.mailboxes[mn.ID] = mb
 	o.eventsMu.Unlock()
+	o.mu.Unlock()
 
 	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
 
@@ -160,7 +177,11 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// the node mailbox + status channel to the Service.
 	nodeID := mn.ID
 	registerFn := func(st chan<- controlplane.StatusChange) *controlplane.NodeMailbox {
-		o.registerNode(nodeID, st)
+		o.mu.Lock()
+		if o.nodes[nodeID] == h {
+			o.registerNode(nodeID, st)
+		}
+		o.mu.Unlock()
 		return mb
 	}
 
@@ -172,7 +193,8 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	go func() {
 		defer close(done)
-		defer o.unregisterNode(mn.ID)
+		defer cancel()
+		defer o.nodeExited(ctx, mn.ID, h)
 		if err := svc.Run(nodeCtx); err != nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
@@ -180,19 +202,51 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	}()
 }
 
-func (o *Orchestrator) stopNode(nodeID int) {
+// nodeExited only retires the exact instance that exited. A delayed exit
+// cannot erase a replacement's mailbox or schedule a deleted node.
+func (o *Orchestrator) nodeExited(ctx context.Context, id int, h *nodeHandle) {
+	o.mu.Lock()
+	if o.nodes[id] != h {
+		o.mu.Unlock()
+		return
+	}
+	delete(o.nodes, id)
+	o.unregisterNode(id)
+	_, wanted := o.wanted[id]
+	if wanted && ctx.Err() == nil {
+		o.failures[id]++
+		attempt := o.failures[id]
+		if attempt > 6 {
+			attempt = 6
+		}
+		delay := time.Second << (attempt - 1)
+		o.retryAt[id] = time.Now().Add(delay)
+		time.AfterFunc(delay, func() {
+			o.mu.Lock()
+			n, ok := o.wanted[id]
+			o.mu.Unlock()
+			if ok && ctx.Err() == nil {
+				o.startNode(ctx, n)
+			}
+		})
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) stopNode(nodeID int, expected *nodeHandle) {
 	o.mu.Lock()
 	h, ok := o.nodes[nodeID]
-	if !ok {
+	_, wanted := o.wanted[nodeID]
+	if !ok || h != expected || wanted {
 		o.mu.Unlock()
 		return
 	}
 	delete(o.nodes, nodeID)
-	o.mu.Unlock()
-
 	o.eventsMu.Lock()
 	delete(o.mailboxes, nodeID)
+	delete(o.statuses, nodeID)
 	o.eventsMu.Unlock()
+	o.mu.Unlock()
 
 	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
@@ -223,6 +277,10 @@ func (o *Orchestrator) stopAll() {
 // ─── Node discovery ──────────────────────────────────────────────────────
 
 func (o *Orchestrator) rediscover(ctx context.Context) {
+	// Responses must be applied in request order; otherwise a slow older
+	// discovery can overwrite a newer inventory and remove a replacement.
+	o.discoverMu.Lock()
+	defer o.discoverMu.Unlock()
 	nodesResp, err := o.client.GetMachineNodes()
 	if err != nil {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
@@ -235,16 +293,23 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	}
 
 	o.mu.Lock()
-	var toRemove []int
-	for id := range o.nodes {
+	o.wanted = wanted
+	for id := range o.failures {
 		if _, ok := wanted[id]; !ok {
-			toRemove = append(toRemove, id)
+			delete(o.failures, id)
+			delete(o.retryAt, id)
+		}
+	}
+	toRemove := make(map[int]*nodeHandle)
+	for id, h := range o.nodes {
+		if _, ok := wanted[id]; !ok {
+			toRemove[id] = h
 		}
 	}
 	o.mu.Unlock()
 
-	for _, id := range toRemove {
-		o.stopNode(id)
+	for id, h := range toRemove {
+		o.stopNode(id, h)
 	}
 
 	for _, n := range nodesResp.Nodes {
@@ -395,9 +460,9 @@ func (p *machineNodePush) IsConnected() bool {
 	return p.ws != nil && p.ws.IsConnected()
 }
 
-func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
+func (p *machineNodePush) SendDeviceReport(devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool {
 	if p.ws == nil {
-		return
+		return false
 	}
 	payload := map[string]interface{}{
 		"node_id": p.nodeID,
@@ -408,6 +473,13 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 		strDevices[fmt.Sprintf("%d", uid)] = ips
 	}
 	payload["devices"] = strDevices
+	if clientAlive != nil {
+		payload["client_alive"] = clientAlive
+	}
+	if snapshot != nil {
+		payload["client_snapshot"] = snapshot
+	}
 	data, _ := json.Marshal(payload)
 	p.ws.SendRaw(panel.WSEventReportDevices, data)
+	return true
 }

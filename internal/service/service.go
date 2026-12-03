@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +20,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -26,6 +29,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/cedar2025/xboard-node/internal/traffic"
 )
 
 type Service struct {
@@ -38,8 +42,16 @@ type Service struct {
 	speedTracker *limiter.SpeedTracker
 	cert         *cert.Manager
 
-	lastConfig *model.NodeSpec
-	lastUsers  []model.UserSpec
+	lastConfig          *model.NodeSpec
+	lastUsers           []model.UserSpec
+	clientAlive         map[int][]string
+	clientSessionActive atomic.Bool
+	clientSessionRetry  time.Time
+	clientBootID        string
+	clientGeneration    int64
+	clientSequence      int64
+	clientSnapshot      *devicereport.Snapshot
+	clientWSFallback    bool
 
 	// nodeLog is the logger with node context for this service instance.
 	nodeLog *nlog.NodeLog
@@ -60,6 +72,8 @@ type Service struct {
 	pushBackoff    apiBackoff // backoff for panel push failures
 
 	// pushActive prevents overlapping push/pull goroutines.
+	outbox     *traffic.Outbox
+	pushDone   chan struct{}
 	pushActive atomic.Bool
 	pullActive atomic.Bool
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
@@ -152,6 +166,10 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
+	bootID, err := newClientBootID()
+	if err != nil {
+		panic(fmt.Sprintf("generate client device boot ID: %v", err))
+	}
 
 	return &Service{
 		cfg:          cfg,
@@ -162,6 +180,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		limiter:      l,
 		speedTracker: st,
 		cert:         certMgr,
+		clientBootID: bootID,
 		wsEvents:     make(chan controlplane.Event, 16),
 		wsStatusCh:   make(chan controlplane.StatusChange, 4),
 		pullResults:  make(chan pullResult, 1),
@@ -169,6 +188,13 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	if s.sink.SupportsReporting() {
+		box, err := traffic.Open(s.cfg.Kernel.ConfigDir, s.cfg.Panel.URL, s.cfg.Panel.NodeID)
+		if err != nil {
+			return fmt.Errorf("open traffic spool: %w", err)
+		}
+		s.outbox = box
+	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
 		return fmt.Errorf("cert manager: %w", err)
@@ -179,7 +205,9 @@ func (s *Service) Run(ctx context.Context) error {
 	if err := s.initialSetup(ctx); err != nil {
 		return fmt.Errorf("initial setup: %w", err)
 	}
-	defer s.kernel.Stop()
+	if s.outbox != nil {
+		s.pushReportAsync(ctx)
+	}
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
@@ -205,25 +233,22 @@ func (s *Service) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			s.pushReportSync()
-			return nil
+			return s.finishReporting()
 
 		case <-trackTicker.C:
 			s.trackAndEnforce(ctx)
 
 		case <-reportTicker.C:
-			s.pushReportAsync()
+			s.pushReportAsync(ctx)
 
 		case <-deviceReportTicker.C:
 			s.reportDevices()
 
 		case <-pullTicker.C:
-			// When WebSocket is connected, skip REST polling entirely.
-			// Config/user updates arrive via WS push.
-			if s.wsClient != nil && s.wsClient.IsConnected() {
-				continue
-			}
-			nlog.Core().Debug("polling from API (ws not connected)")
+			// Keep the configured REST poll as a reconciliation path even while
+			// WebSocket is connected. Push events remain the fast path, while this
+			// bounded snapshot repairs state after a dropped or missed event.
+			nlog.Core().Debug("polling from API for state reconciliation")
 			s.pullViaAPIAsync(ctx)
 
 		case result := <-s.pullResults:
@@ -806,7 +831,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 
 		for _, delta := range deltaUsers {
 			for _, old := range s.lastUsers {
-				if old.ID == delta.ID && old.UUID != delta.UUID {
+				if old.UUID == delta.UUID && old.ID != delta.ID {
 					s.kernel.RemoveUsers([]model.UserSpec{old})
 					break
 				}
@@ -832,14 +857,18 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		if deltaUsers == nil || len(deltaUsers) == 0 {
 			return
 		}
-		filtered := subtractUsers(s.lastUsers, deltaUsers)
+		// Removal events may contain only an ID. Resolve them against the last
+		// complete snapshot before calling the kernel so implementations that
+		// need UUID-backed runtime state receive a complete UserSpec.
+		removedUsers := resolveRemovedUsers(s.lastUsers, deltaUsers)
+		filtered := subtractUsers(s.lastUsers, removedUsers)
 
 		if !s.kernel.IsRunning() {
 			return
 		}
 
 		prevUsers, prevHash := s.prepareUserState(filtered)
-		removed, err := s.kernel.RemoveUsers(deltaUsers)
+		removed, err := s.kernel.RemoveUsers(removedUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
 			if _, _, err := s.kernel.UpdateUsers(filtered); err != nil {
@@ -857,7 +886,36 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 	}
 }
 
-// mergeUsers overlays deltaUsers onto base (keyed by ID). New users are
+// resolveRemovedUsers resolves UUID removals. ID-only removal is deliberately
+// expanded to every matching credential, since an account can have installs.
+func resolveRemovedUsers(base, delta []model.UserSpec) []model.UserSpec {
+	byUUID := make(map[string]model.UserSpec, len(base))
+	for _, user := range base {
+		byUUID[user.UUID] = user
+	}
+
+	resolved := make([]model.UserSpec, 0, len(delta))
+	for _, user := range delta {
+		if user.UUID != "" {
+			if known, ok := byUUID[user.UUID]; ok {
+				resolved = append(resolved, known)
+				continue
+			}
+		}
+		if user.UUID == "" {
+			for _, known := range base {
+				if known.ID == user.ID {
+					resolved = append(resolved, known)
+				}
+			}
+			continue
+		}
+		resolved = append(resolved, user)
+	}
+	return resolved
+}
+
+// mergeUsers overlays deltaUsers onto base (keyed by authenticated UUID). New users are
 // appended, existing users have their properties overwritten.
 func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
 	// Handle nil slices
@@ -868,12 +926,12 @@ func mergeUsers(base, delta []model.UserSpec) []model.UserSpec {
 		return base
 	}
 
-	m := make(map[int]model.UserSpec, len(base))
+	m := make(map[string]model.UserSpec, len(base))
 	for _, u := range base {
-		m[u.ID] = u
+		m[u.UUID] = u
 	}
 	for _, u := range delta {
-		m[u.ID] = u
+		m[u.UUID] = u
 	}
 	out := make([]model.UserSpec, 0, len(m))
 	for _, u := range m {
@@ -890,13 +948,13 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 	if delta == nil || len(delta) == 0 {
 		return base
 	}
-	removeSet := make(map[int]struct{}, len(delta))
+	removeSet := make(map[string]struct{}, len(delta))
 	for _, u := range delta {
-		removeSet[u.ID] = struct{}{}
+		removeSet[u.UUID] = struct{}{}
 	}
 	out := make([]model.UserSpec, 0, len(base))
 	for _, u := range base {
-		if _, ok := removeSet[u.ID]; !ok {
+		if _, ok := removeSet[u.UUID]; !ok {
 			out = append(out, u)
 		}
 	}
@@ -948,6 +1006,14 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 
 	s.tracker.Process(traffic, aliveIPs, connCount)
+	s.metricsMu.Lock()
+	s.clientAlive = s.kernel.ClientAlive()
+	if s.clientGeneration > 0 && s.clientSequence < 9007199254740991 {
+		s.clientSequence++
+		s.clientSnapshot = &devicereport.Snapshot{BootID: s.clientBootID, Generation: s.clientGeneration, Sequence: s.clientSequence, ObservedAtMS: time.Now().UnixMilli()}
+	}
+	s.metricsMu.Unlock()
+	s.ensureClientReportSession(ctx)
 
 	// Only log stats if there's actual traffic or connections
 	if connCount > 0 || len(traffic) > 0 {
@@ -959,62 +1025,106 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	}
 }
 
-// pushReportAsync sends the report in a background goroutine so the select
-// loop is never blocked by slow HTTP. Only one push runs at a time.
-func (s *Service) pushReportAsync() {
+// The main loop alone transfers counter deltas into the durable spool.
+func (s *Service) storeTraffic() error {
+	data := s.tracker.FlushTraffic()
+	owned, err := s.outbox.Store(data)
+	if !owned {
+		s.tracker.RestoreTraffic(data)
+	}
+	return err
+}
+
+func (s *Service) pushReportAsync(ctx context.Context) {
 	if !s.sink.SupportsReporting() {
+		return
+	}
+	if err := s.storeTraffic(); err != nil {
+		nlog.Core().Error("persist traffic", "error", err)
 		return
 	}
 	if !s.pushActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("push already in progress, skipping")
 		return
 	}
 	if s.pushBackoff.shouldSkip() {
-		nlog.Core().Debug("skipping report due to backoff")
 		s.pushActive.Store(false)
 		return
 	}
-
-	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
-	status := monitor.Collect()
-	metrics := s.buildMetrics(status)
-	metrics["kernel_status"] = s.kernel.IsRunning()
-
+	report := s.reportPayload(ctx, false)
+	done := make(chan struct{})
+	s.pushDone = done
 	go func() {
+		defer close(done)
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				s.tracker.RestoreTraffic(traffic)
-			}
-			if len(aliveIPs) > 0 {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
-			s.pushBackoff.onFailure()
-			return
+		err := s.outbox.Drain(ctx, s.sink.ReportBatch)
+		// Presence and health should keep flowing even when traffic cannot be acknowledged.
+		statusErr := s.sink.Report(report)
+		if statusErr != nil {
+			s.tracker.RestoreAliveIPs(report.Alive)
 		}
-		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
+		if err != nil || statusErr != nil {
+			nlog.Core().Warn("report delivery failed", "traffic", err, "status", statusErr)
+			s.pushBackoff.onFailure()
+		} else {
+			s.pushBackoff.onSuccess()
+		}
 	}()
 }
 
-// pushReportSync is used only during shutdown to ensure final data is sent.
-func (s *Service) pushReportSync() {
-	if !s.sink.SupportsReporting() {
-		return
+func (s *Service) reportPayload(ctx context.Context, final bool) controlplane.ReportPayload {
+	alive := s.tracker.FlushAliveIPs()
+	s.metricsMu.RLock()
+	clientAlive := cloneClientAlive(s.clientAlive)
+	snapshot := cloneClientSnapshot(s.clientSnapshot)
+	if !final && s.wsClient != nil && s.wsClient.IsConnected() && !s.clientWSFallback {
+		clientAlive, snapshot = nil, nil
 	}
-	traffic := s.tracker.FlushTraffic()
-	aliveIPs := s.tracker.FlushAliveIPs()
-	online := s.tracker.CurrentOnline()
+	s.metricsMu.RUnlock()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
+	return controlplane.ReportPayload{Context: ctx, Alive: alive, Online: s.tracker.CurrentOnline(), ClientAlive: clientAlive,
+		ClientSnapshot: snapshot, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed},
+		Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}
+}
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-		nlog.Core().Warn("failed to push final report", "error", err)
+func (s *Service) finishReporting() error {
+	if !s.sink.SupportsReporting() {
+		s.kernel.Stop()
+		return nil
 	}
+	// The kernel has its own bounded connection drain. Close it before taking
+	// the last delta so traffic during shutdown is included.
+	counters := s.kernel.StopAndCollectTraffic()
+	if len(counters) > 0 {
+		s.tracker.Process(counters, nil, 0)
+	}
+	if err := s.storeTraffic(); err != nil {
+		return fmt.Errorf("persist final traffic: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	return s.flushFinal(ctx)
+}
+
+func (s *Service) flushFinal(ctx context.Context) error {
+	if s.pushDone != nil {
+		select {
+		case <-s.pushDone:
+		case <-ctx.Done():
+			nlog.Core().Warn("in-flight report timed out; traffic retained")
+			return nil
+		}
+	}
+	if err := s.outbox.Drain(ctx, s.sink.ReportBatch); err != nil {
+		nlog.Core().Warn("final traffic retained for replay", "error", err)
+	}
+	if ctx.Err() == nil {
+		if err := s.sink.Report(s.reportPayload(ctx, true)); err != nil {
+			nlog.Core().Warn("final status report failed", "error", err)
+		}
+	}
+	return nil
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
@@ -1126,6 +1236,54 @@ func computeUserHash(users []model.UserSpec) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+func cloneClientAlive(src map[int][]string) map[int][]string {
+	if src == nil {
+		return nil
+	}
+	out := make(map[int][]string, len(src))
+	for id, devices := range src {
+		out[id] = append([]string(nil), devices...)
+	}
+	return out
+}
+
+func cloneClientSnapshot(src *devicereport.Snapshot) *devicereport.Snapshot {
+	if src == nil {
+		return nil
+	}
+	copy := *src
+	return &copy
+}
+
+func newClientBootID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func (s *Service) ensureClientReportSession(ctx context.Context) {
+	s.metricsMu.Lock()
+	if ctx.Err() != nil || s.sink == nil || s.clientAlive == nil || s.clientGeneration > 0 ||
+		(s.cfg != nil && s.cfg.IsStandalone()) || time.Now().Before(s.clientSessionRetry) || !s.clientSessionActive.CompareAndSwap(false, true) {
+		s.metricsMu.Unlock()
+		return
+	}
+	s.clientSessionRetry = time.Now().Add(time.Minute)
+	s.metricsMu.Unlock()
+	go func() {
+		defer s.clientSessionActive.Store(false)
+		generation, err := s.sink.BeginClientReportSession(s.clientBootID)
+		if err != nil || ctx.Err() != nil || generation <= 0 || generation > 9007199254740991 {
+			return
+		}
+		s.metricsMu.Lock()
+		s.clientGeneration = generation
+		s.metricsMu.Unlock()
+	}()
+}
+
 // ─── Device management ──────────────────────────────────────────────────
 
 // sendDeviceBatch reports local device snapshot to panel via WS.
@@ -1135,13 +1293,29 @@ func (s *Service) sendDeviceBatch() {
 	}
 
 	devices := s.tracker.FlushAliveIPs()
+	s.metricsMu.RLock()
+	clientAlive := cloneClientAlive(s.clientAlive)
+	snapshot := cloneClientSnapshot(s.clientSnapshot)
+	s.metricsMu.RUnlock()
+	if snapshot == nil {
+		clientAlive = nil
+	}
+	shouldSendClient := snapshot != nil && clientAlive != nil
 	// FlushAliveIPs returns nil if no changes since last flush
-	if devices == nil {
+	if devices == nil && !shouldSendClient {
 		nlog.Core().Debug("device snapshot unchanged, skipping")
 		return
 	}
-	s.sink.ReportDevices(s.wsClient, devices)
-	nlog.Core().Debug("device snapshot sent", "users", len(devices))
+	if !s.sink.ReportDevices(s.wsClient, devices, clientAlive, snapshot) {
+		s.metricsMu.Lock()
+		s.clientWSFallback = true
+		s.metricsMu.Unlock()
+	} else {
+		s.metricsMu.Lock()
+		s.clientWSFallback = false
+		s.metricsMu.Unlock()
+	}
+	nlog.Core().Debug("device snapshot sent", "users", len(devices), "client_users", len(clientAlive))
 }
 
 // reportDevices periodically reports device snapshot to panel.

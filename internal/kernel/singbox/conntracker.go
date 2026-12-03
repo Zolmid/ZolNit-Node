@@ -15,6 +15,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 
+	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -36,26 +37,51 @@ type userStats struct {
 
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
+	devices   map[string]int // authenticated client_device_id → refcount
 	connCount int            // total active connections
 }
 
 // addConn registers a new connection from sourceIP.
-func (u *userStats) addConn(sourceIP string) {
+func (u *userStats) addConn(sourceIP, deviceID string) {
 	u.mu.Lock()
 	u.connCount++
-	u.ips[sourceIP]++
+	if deviceID != "" {
+		u.devices[deviceID]++
+	} else {
+		u.ips[sourceIP]++
+	}
 	u.mu.Unlock()
 }
 
 // removeConn unregisters a connection from sourceIP.
-func (u *userStats) removeConn(sourceIP string) {
+func (u *userStats) removeConn(sourceIP, deviceID string) {
 	u.mu.Lock()
 	u.connCount--
-	u.ips[sourceIP]--
-	if u.ips[sourceIP] <= 0 {
-		delete(u.ips, sourceIP)
+	if deviceID != "" {
+		u.devices[deviceID]--
+		if u.devices[deviceID] <= 0 {
+			delete(u.devices, deviceID)
+		}
+	} else {
+		u.ips[sourceIP]--
+		if u.ips[sourceIP] <= 0 {
+			delete(u.ips, sourceIP)
+		}
 	}
 	u.mu.Unlock()
+}
+
+func (u *userStats) aliveDeviceList() map[string]bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.devices) == 0 {
+		return nil
+	}
+	r := make(map[string]bool, len(u.devices))
+	for id := range u.devices {
+		r[id] = true
+	}
+	return r
 }
 
 // distinctIPs returns the number of distinct IPs currently connected.
@@ -122,10 +148,12 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	usersMu sync.RWMutex
-	users   map[int]*userStats  // userID → stats
-	uuidMap map[string]int      // UUID → userID (for lookup in RoutedConnection)
-	connMap map[string]net.Conn // connID → conn (only for force-close support)
+	usersMu      sync.RWMutex
+	users        map[int]*userStats // userID → stats
+	uuidMap      map[string]int     // UUID → userID (for lookup in RoutedConnection)
+	deviceByUUID map[string]string  // UUID → panel-authenticated per-install ID
+	userGates    map[string]*userGate
+	connMap      map[string]connRef // connID → closer (TCP and packet connections)
 
 	idCounter atomic.Int64
 
@@ -141,12 +169,23 @@ type ConnTracker struct {
 	globalLastUpdate time.Time
 }
 
+type userGate struct {
+	revoked atomic.Bool
+}
+
+type connRef struct {
+	uuid   string
+	closer io.Closer
+}
+
 // NewConnTracker creates a tracker.
 func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
 		users:         make(map[int]*userStats),
 		uuidMap:       make(map[string]int),
-		connMap:       make(map[string]net.Conn),
+		deviceByUUID:  make(map[string]string),
+		userGates:     make(map[string]*userGate),
+		connMap:       make(map[string]connRef),
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -165,14 +204,45 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 // structs exist for all users. Old users that are no longer present keep
 // their stats until their connections drain.
 func (t *ConnTracker) SetUserMap(m map[string]int) {
+	t.setUserMap(m, nil)
+}
+
+// SetUsers preserves multiple credentials for one account; UUID is the key.
+func (t *ConnTracker) SetUsers(users []model.UserSpec) {
+	m := make(map[string]int, len(users))
+	d := make(map[string]string, len(users))
+	for _, u := range users {
+		m[u.UUID] = u.ID
+		if u.ClientDeviceID != "" {
+			d[u.UUID] = u.ClientDeviceID
+		}
+	}
+	t.setUserMap(m, d)
+}
+func (t *ConnTracker) setUserMap(m map[string]int, devices map[string]string) {
+	var closeList []io.Closer
 	t.usersMu.Lock()
+	for uuid, gate := range t.userGates {
+		if _, ok := m[uuid]; !ok {
+			gate.revoked.Store(true)
+			closeList = append(closeList, t.connectionsForUUIDLocked(uuid)...)
+			delete(t.userGates, uuid)
+		}
+	}
+	for uuid := range m {
+		if _, ok := t.userGates[uuid]; !ok {
+			t.userGates[uuid] = &userGate{}
+		}
+	}
 	t.uuidMap = m
+	t.deviceByUUID = devices
 	for _, uid := range m {
 		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
+			t.users[uid] = &userStats{ips: make(map[string]int), devices: make(map[string]int)}
 		}
 	}
 	t.usersMu.Unlock()
+	closeConnections(closeList)
 }
 
 // UpdateGlobalDevices syncs global device state from panel.
@@ -214,7 +284,9 @@ func (t *ConnTracker) RoutedConnection(
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
+	deviceID := t.deviceByUUID[uuid]
 	us := t.users[uid]
+	gate := t.userGates[uuid]
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
@@ -229,39 +301,30 @@ func (t *ConnTracker) RoutedConnection(
 		}
 	}
 
-	// Register connection
-	if us != nil {
-		us.addConn(sourceIP)
-	}
-
 	connID := t.nextID()
-
-	// Store conn reference for force-close support
-	t.usersMu.Lock()
-	t.connMap[connID] = conn
-	t.usersMu.Unlock()
-
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
 		lim = (*slf)(uuid)
 	}
-
-	return &trackedConn{
-		Conn:     conn,
-		tracker:  t,
-		us:       us,
-		userID:   uid,
-		connID:   connID,
-		sourceIP: sourceIP,
-		limiter:  lim,
-		ctx:      ctx,
+	tracked := &trackedConn{
+		Conn: conn, tracker: t, us: us, userID: uid, connID: connID,
+		sourceIP: sourceIP, deviceID: deviceID, limiter: lim, ctx: ctx, gate: gate,
 	}
+	t.usersMu.Lock()
+	if t.uuidMap[uuid] != uid || gate == nil || gate.revoked.Load() || t.userGates[uuid] != gate {
+		t.usersMu.Unlock()
+		_ = conn.Close()
+		return conn
+	}
+	if us != nil {
+		us.addConn(sourceIP, deviceID)
+	}
+	t.connMap[connID] = connRef{uuid: uuid, closer: tracked}
+	t.usersMu.Unlock()
+	return tracked
 }
 
-// RoutedPacketConnection wraps UDP with per-user counting (UDP not in connMap).
-// Note: UDP connections are NOT stored in connMap because connMap is typed as
-// map[string]net.Conn, but PacketConn is a different interface. Force-close
-// for UDP connections is handled directly via trackedPacketConn.Close().
+// RoutedPacketConnection wraps UDP with per-user counting and revocation.
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
@@ -272,7 +335,9 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
+	deviceID := t.deviceByUUID[uuid]
 	us := t.users[uid]
+	gate := t.userGates[uuid]
 	t.usersMu.RUnlock()
 
 	// Device limit gate-keeping
@@ -287,27 +352,37 @@ func (t *ConnTracker) RoutedPacketConnection(
 		}
 	}
 
-	if us != nil {
-		us.addConn(sourceIP)
-	}
-
 	connID := t.nextID()
-
-	var lim *rate.Limiter
-	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+	t.usersMu.Lock()
+	if t.uuidMap[uuid] != uid || gate == nil || gate.revoked.Load() || t.userGates[uuid] != gate {
+		t.usersMu.Unlock()
+		_ = conn.Close()
+		return conn
 	}
-
-	return &trackedPacketConn{
+	if us != nil {
+		us.addConn(sourceIP, deviceID)
+	}
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		tracker:    t,
 		us:         us,
 		userID:     uid,
 		connID:     connID,
 		sourceIP:   sourceIP,
-		limiter:    lim,
+		deviceID:   deviceID,
+		gate:       gate,
 		ctx:        ctx,
 	}
+	t.connMap[connID] = connRef{uuid: uuid, closer: tracked}
+	t.usersMu.Unlock()
+
+	var lim *rate.Limiter
+	if slf := t.speedLimitFunc.Load(); slf != nil {
+		lim = (*slf)(uuid)
+	}
+
+	tracked.limiter = lim
+	return tracked
 }
 
 // checkDeviceGate rejects connections exceeding device limit.
@@ -440,26 +515,67 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 	return
 }
 
+// ClientAlive is keyed by account ID but derives identities exclusively from
+// credentials authenticated by the inbound (never source IPs or client labels).
+func (t *ConnTracker) ClientAlive() map[int][]string {
+	t.usersMu.RLock()
+	defer t.usersMu.RUnlock()
+	out := make(map[int][]string)
+	for uid, us := range t.users {
+		for id := range us.aliveDeviceList() {
+			out[uid] = append(out[uid], id)
+		}
+		sort.Strings(out[uid])
+	}
+	return out
+}
+
 // CloseByID force-closes a connection by its ID.
 func (t *ConnTracker) CloseByID(id string) bool {
 	t.usersMu.RLock()
-	conn, ok := t.connMap[id]
+	ref, ok := t.connMap[id]
 	t.usersMu.RUnlock()
 	if !ok {
 		return false
 	}
-	if conn != nil {
-		conn.Close()
+	if ref.closer != nil {
+		_ = ref.closer.Close()
 	}
 	return true
 }
 
 // CloseByUUID force-closes ALL connections for a given user UUID.
 func (t *ConnTracker) CloseByUUID(uuid string) int {
-	// This is a no-op for now — sing-box doesn't expose per-user connection
-	// kill easily. The kernel's RemoveUsers removes the inbound user which
-	// prevents new connections, and existing connections will fail on next I/O.
-	return 0
+	t.usersMu.Lock()
+	gate := t.userGates[uuid]
+	if gate == nil {
+		t.usersMu.Unlock()
+		return 0
+	}
+	gate.revoked.Store(true)
+	closeList := t.connectionsForUUIDLocked(uuid)
+	// A connection kick leaves the user configured, so later authenticated
+	// connections receive a fresh gate.
+	t.userGates[uuid] = &userGate{}
+	t.usersMu.Unlock()
+	closeConnections(closeList)
+	return len(closeList)
+}
+
+func (t *ConnTracker) connectionsForUUIDLocked(uuid string) []io.Closer {
+	var closeList []io.Closer
+	for _, ref := range t.connMap {
+		if ref.uuid == uuid && ref.closer != nil {
+			closeList = append(closeList, ref.closer)
+		}
+	}
+	return closeList
+}
+
+func closeConnections(closers []io.Closer) {
+	for _, closer := range closers {
+		_ = closer.Close()
+	}
 }
 
 // ActiveCount returns the total number of active connections.
@@ -564,18 +680,26 @@ type trackedConn struct {
 	userID   int        // user ID for device tracking
 	connID   string
 	sourceIP string
+	deviceID string
 	limiter  *rate.Limiter
 	ctx      context.Context
+	gate     *userGate
 	closed   atomic.Bool
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
+	if c.gate == nil || c.gate.revoked.Load() {
+		return 0, net.ErrClosed
+	}
 	if c.limiter != nil {
 		if burst := c.limiter.Burst(); len(b) > burst {
 			b = b[:burst]
 		}
 	}
 	n, err := c.Conn.Read(b)
+	if c.gate.revoked.Load() {
+		return 0, net.ErrClosed
+	}
 	if n > 0 {
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
@@ -602,6 +726,9 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
+	if c.gate == nil || c.gate.revoked.Load() {
+		return 0, net.ErrClosed
+	}
 	// Apply rate limiting before write
 	if c.limiter != nil {
 		if burst := c.limiter.Burst(); len(b) > burst {
@@ -624,6 +751,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		}
 	}
 
+	if c.gate.revoked.Load() {
+		return 0, net.ErrClosed
+	}
 	n, err := c.Conn.Write(b)
 	if n > 0 && c.us != nil {
 		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
@@ -634,7 +764,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
+			c.us.removeConn(c.sourceIP, c.deviceID)
 		}
 		c.tracker.removeConnRef(c.connID)
 	}
@@ -693,13 +823,21 @@ type trackedPacketConn struct {
 	userID   int
 	connID   string
 	sourceIP string
+	deviceID string
 	limiter  *rate.Limiter
 	ctx      context.Context
+	gate     *userGate
 	closed   atomic.Bool
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
+	if c.gate == nil || c.gate.revoked.Load() {
+		return singM.Socksaddr{}, net.ErrClosed
+	}
 	dest, err := c.PacketConn.ReadPacket(buffer)
+	if c.gate.revoked.Load() {
+		return singM.Socksaddr{}, net.ErrClosed
+	}
 	if err == nil {
 		n := int64(buffer.Len())
 		if c.us != nil {
@@ -727,6 +865,9 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 }
 
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {
+	if c.gate == nil || c.gate.revoked.Load() {
+		return net.ErrClosed
+	}
 	n := int64(buffer.Len())
 
 	// Apply rate limiting before write
@@ -747,6 +888,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 		}
 	}
 
+	if c.gate.revoked.Load() {
+		return net.ErrClosed
+	}
 	err := c.PacketConn.WritePacket(buffer, dest)
 	if err == nil && c.us != nil {
 		c.us.download.Add(n) // 向入站写入 = 用户下载
@@ -757,7 +901,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
 		if c.us != nil {
-			c.us.removeConn(c.sourceIP)
+			c.us.removeConn(c.sourceIP, c.deviceID)
 		}
 		c.tracker.removeConnRef(c.connID)
 	}

@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -10,6 +11,9 @@ import (
 func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if n == nil {
 		return nil
+	}
+	if n.ListenIP != "" && net.ParseIP(n.ListenIP) == nil {
+		return fmt.Errorf("listen_ip %q is not a valid IP address", n.ListenIP)
 	}
 
 	effectiveKernelType := strings.TrimSpace(kcfg.Type)

@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"testing"
+	"time"
 )
 
 func TestProcess_InitialTraffic(t *testing.T) {
@@ -181,6 +182,112 @@ func TestFlushAliveIPs_DedupSameIP(t *testing.T) {
 	flushed := tr.FlushAliveIPs()
 	if len(flushed[1]) != 1 {
 		t.Errorf("expected 1 IP, got %d", len(flushed[1]))
+	}
+}
+
+// fakeClock lets tests advance the tracker clock deterministically.
+func fakeClock(tr *Tracker) *time.Time {
+	now := time.Unix(1_800_000_000, 0)
+	tr.now = func() time.Time { return now }
+	return &now
+}
+
+// Steady connections must be re-sent before the panel's 300s TTL expires,
+// even though the alive set never changes.
+func TestFlushAliveIPs_HeartbeatForUnchangedSnapshot(t *testing.T) {
+	tr := New()
+	now := fakeClock(tr)
+	tr.Process(nil, map[int]map[string]bool{7: {"1.1.1.1": true, "2.2.2.2": true}}, 2)
+
+	if got := tr.FlushAliveIPs(); len(got[7]) != 2 {
+		t.Fatalf("first flush: got %v", got)
+	}
+	sent := 1
+	// Simulate 10 minutes of 10s flush ticks with an unchanged snapshot.
+	var lastSend time.Time = *now
+	for i := 0; i < 60; i++ {
+		*now = now.Add(10 * time.Second)
+		tr.Process(nil, map[int]map[string]bool{7: {"2.2.2.2": true, "1.1.1.1": true}}, 2)
+		if got := tr.FlushAliveIPs(); got != nil {
+			if len(got[7]) != 2 {
+				t.Fatalf("heartbeat payload: got %v", got)
+			}
+			if gap := now.Sub(lastSend); gap > AliveRefreshInterval {
+				t.Fatalf("heartbeat gap %v exceeds %v", gap, AliveRefreshInterval)
+			}
+			lastSend = *now
+			sent++
+		}
+	}
+	if sent < 10 || sent > 12 {
+		t.Fatalf("expected ~one send per minute over 10 minutes, got %d", sent)
+	}
+	if AliveRefreshInterval*2 >= 300*time.Second {
+		t.Fatalf("refresh interval %v leaves no margin under panel TTL", AliveRefreshInterval)
+	}
+}
+
+// An idle node sends the transition to empty once and then stays quiet.
+func TestFlushAliveIPs_EmptyOnlyOnChange(t *testing.T) {
+	tr := New()
+	now := fakeClock(tr)
+	if got := tr.FlushAliveIPs(); got != nil {
+		t.Fatalf("idle start should not send, got %v", got)
+	}
+	tr.Process(nil, map[int]map[string]bool{7: {"1.1.1.1": true}}, 1)
+	if got := tr.FlushAliveIPs(); len(got[7]) != 1 {
+		t.Fatalf("got %v", got)
+	}
+	*now = now.Add(time.Second)
+	tr.Process(nil, map[int]map[string]bool{}, 0)
+	got := tr.FlushAliveIPs()
+	if got == nil || len(got) != 0 {
+		t.Fatalf("transition to empty must send an empty snapshot, got %#v", got)
+	}
+	*now = now.Add(10 * time.Minute)
+	if got := tr.FlushAliveIPs(); got != nil {
+		t.Fatalf("empty snapshot must not heartbeat, got %v", got)
+	}
+}
+
+// After a failed push the latest snapshot is re-sent on the next flush,
+// even if it did not change.
+func TestRestoreAliveIPs_ForcesResend(t *testing.T) {
+	tr := New()
+	fakeClock(tr)
+	tr.Process(nil, map[int]map[string]bool{7: {"1.1.1.1": true}}, 1)
+	failed := tr.FlushAliveIPs()
+	if failed == nil {
+		t.Fatal("expected initial snapshot")
+	}
+	if got := tr.FlushAliveIPs(); got != nil {
+		t.Fatalf("expected nil before failure, got %v", got)
+	}
+	tr.RestoreAliveIPs(failed)
+	got := tr.FlushAliveIPs()
+	if len(got[7]) != 1 || got[7][0] != "1.1.1.1" {
+		t.Fatalf("expected forced resend, got %v", got)
+	}
+	if again := tr.FlushAliveIPs(); again != nil {
+		t.Fatalf("force flag must clear after resend, got %v", again)
+	}
+}
+
+// Returned maps are independent so an in-flight async push is never mutated
+// by a concurrent flush from the WS device-report path.
+func TestFlushAliveIPs_ReturnsIndependentMaps(t *testing.T) {
+	tr := New()
+	now := fakeClock(tr)
+	tr.Process(nil, map[int]map[string]bool{7: {"1.1.1.1": true}}, 1)
+	first := tr.FlushAliveIPs()
+	*now = now.Add(time.Second)
+	tr.Process(nil, map[int]map[string]bool{8: {"3.3.3.3": true}}, 1)
+	second := tr.FlushAliveIPs()
+	if len(first) != 1 || len(first[7]) != 1 || first[8] != nil {
+		t.Fatalf("first snapshot was mutated: %v", first)
+	}
+	if len(second) != 1 || len(second[8]) != 1 {
+		t.Fatalf("second snapshot wrong: %v", second)
 	}
 }
 

@@ -3,8 +3,10 @@ package controlplane
 import (
 	"context"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/traffic"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/model"
 )
 
@@ -54,8 +56,14 @@ func (l *LocalControlPlane) Discover(ctx context.Context, _ func() map[string]in
 	}
 }
 
-func (l *LocalControlPlane) Report(payload ReportPayload) error { _ = payload; return nil }
-func (l *LocalControlPlane) ReportDevices(push PushClient, devices map[int][]string) {
-	_, _ = push, devices
+func (l *LocalControlPlane) ReportBatch(ctx context.Context, batch traffic.Batch) error {
+	return nil
+}
+
+func (l *LocalControlPlane) Report(payload ReportPayload) error             { _ = payload; return nil }
+func (l *LocalControlPlane) BeginClientReportSession(string) (int64, error) { return 0, nil }
+func (l *LocalControlPlane) ReportDevices(push PushClient, devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool {
+	_, _, _, _ = push, devices, clientAlive, snapshot
+	return false
 }
 func (l *LocalControlPlane) Metrics() APIMetrics { return APIMetrics{} }

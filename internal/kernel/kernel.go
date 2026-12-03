@@ -57,6 +57,8 @@ type Kernel interface {
 	Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls TLSCert) error
 	// Stop gracefully shuts down the kernel, draining active connections.
 	Stop()
+	// StopAndCollectTraffic returns final cumulative counters after connections close.
+	StopAndCollectTraffic() map[int][2]int64
 	// IsRunning returns whether the kernel is currently accepting connections.
 	IsRunning() bool
 	// Reload re-generates the full config and hot-swaps listeners/routes.
@@ -83,9 +85,13 @@ type Kernel interface {
 	// per-user alive IP sets. The kernel maintains these internally using
 	// per-user atomic counters — no per-connection iteration needed.
 	// aliveIPs maps userID → set of source IPs currently connected.
-	// traffic maps userID → [upload, download] cumulative bytes.
+	// traffic maps userID → [upload, download] cumulative bytes. Counters
+	// remain monotonic across instance replacement within this Kernel object,
+	// including bytes from connections draining on retired instances.
 	// connCount is the total number of active connections (for metrics).
 	GetUserTraffic(ctx context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error)
+	// ClientAlive contains only panel-mapped authenticated custom installs.
+	ClientAlive() map[int][]string
 	// CloseConnection terminates a specific connection by ID.
 	CloseConnection(ctx context.Context, connID string) error
 	// CloseUserConnections terminates all connections for the given user UUID.
@@ -122,23 +128,23 @@ func ComputeHash(nc *model.NodeSpec, users []model.UserSpec) string {
 // from oldUsers to newUsers. This is a pure helper used by callers; kernels
 // may also use it internally.
 func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.UserSpec) {
-	oldMap := make(map[int]model.UserSpec, len(oldUsers))
+	oldMap := make(map[string]model.UserSpec, len(oldUsers))
 	for _, u := range oldUsers {
-		oldMap[u.ID] = u
+		oldMap[u.UUID] = u
 	}
-	newMap := make(map[int]model.UserSpec, len(newUsers))
+	newMap := make(map[string]model.UserSpec, len(newUsers))
 	for _, u := range newUsers {
-		newMap[u.ID] = u
+		newMap[u.UUID] = u
 	}
 
 	for _, u := range newUsers {
-		old, exists := oldMap[u.ID]
-		if !exists || old.UUID != u.UUID {
+		old, exists := oldMap[u.UUID]
+		if !exists || old.ID != u.ID || old.ClientDeviceID != u.ClientDeviceID {
 			toAdd = append(toAdd, u)
 		}
 	}
 	for _, u := range oldUsers {
-		if _, exists := newMap[u.ID]; !exists {
+		if _, exists := newMap[u.UUID]; !exists {
 			toRemove = append(toRemove, u)
 		}
 	}

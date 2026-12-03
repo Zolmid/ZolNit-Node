@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/gorilla/websocket"
 )
 
@@ -26,6 +27,12 @@ func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 		if q.Get("token") == "" || q.Get("node_id") == "" {
 			http.Error(w, "missing auth params", http.StatusUnauthorized)
 			return
+		}
+		if q.Get("capabilities") != "client_device_auth" || q.Get("client_device_auth") != "1" {
+			t.Errorf("device auth query capability = %q/%q", q.Get("capabilities"), q.Get("client_device_auth"))
+		}
+		if got := r.Header.Get("X-ZolNit-Client-Devices"); got != "1" {
+			t.Errorf("device capability header = %q, want 1", got)
 		}
 
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -147,6 +154,31 @@ func TestWSClient_ConnectAndReceiveDataEvents(t *testing.T) {
 
 	if !ws.IsConnected() {
 		t.Error("expected IsConnected() = true while server is running")
+	}
+}
+
+func TestSendDeviceReportCarriesAdditiveClientAliveIncludingEmptyRemoval(t *testing.T) {
+	w := &WSClient{writeCh: make(chan wsMessage, 2)}
+	w.connected.Store(true)
+	snapshot := &devicereport.Snapshot{BootID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Generation: 1, Sequence: 1, ObservedAtMS: 1}
+	w.SendDeviceReport(map[int][]string{7: {"198.51.100.7"}}, map[int][]string{7: {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}, snapshot)
+	first := <-w.writeCh
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(first.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload["devices"]; !ok {
+		t.Fatalf("report missing legacy devices: %s", first.Data)
+	}
+	if got := string(payload["client_alive"]); !strings.Contains(got, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("client_alive = %s", got)
+	}
+	// An explicit empty map is the removal snapshot; nil means omitted legacy
+	// compatibility, not an IP-derived replacement for custom installs.
+	w.SendDeviceReport(nil, map[int][]string{}, snapshot)
+	removed := <-w.writeCh
+	if !strings.Contains(string(removed.Data), `"client_alive":{}`) {
+		t.Fatalf("missing empty client removal: %s", removed.Data)
 	}
 }
 

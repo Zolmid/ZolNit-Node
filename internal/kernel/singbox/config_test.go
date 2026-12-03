@@ -3,6 +3,7 @@ package singbox
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -524,6 +525,40 @@ func TestBuildConfig(t *testing.T) {
 		t.Fatalf("inbounds: got %d, want 1", len(inbounds))
 	}
 	assertMapValue(t, inbounds[0], "type", "shadowsocks")
+}
+
+func TestBuildInboundListenIP(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listenIP string
+		want     string
+	}{
+		{name: "default dual stack", want: "::"},
+		{name: "explicit IPv4", listenIP: "0.0.0.0", want: "0.0.0.0"},
+		{name: "explicit IPv6", listenIP: "2001:b030:a42d:5d04::1255", want: "2001:b030:a42d:5d04::1255"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nc := &panel.NodeConfig{
+				Protocol:   "hysteria",
+				ListenIP:   tc.listenIP,
+				ServerPort: 10086,
+			}
+			inbound := buildInbound(testNodeSpec(nc), testUsers, kernel.TLSCert{})
+			assertMapValue(t, inbound, "listen", tc.want)
+			assertMapValue(t, inbound, "listen_port", 10086)
+		})
+	}
+}
+
+func TestNodeSpecRejectsNonIPListenAddress(t *testing.T) {
+	_, err := model.NodeSpecFromPanelValidated(&panel.NodeConfig{
+		Protocol:   "hysteria",
+		ListenIP:   "example.com",
+		ServerPort: 10086,
+	}, config.KernelConfig{Type: "singbox"})
+	if err == nil || !strings.Contains(err.Error(), "listen_ip") {
+		t.Fatalf("NodeSpecFromPanelValidated() error = %v, want invalid listen_ip", err)
+	}
 }
 
 func TestBuildConfig_OutboundPriority(t *testing.T) {

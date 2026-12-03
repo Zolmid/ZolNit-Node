@@ -41,14 +41,18 @@ type SingBox struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	users      []model.UserSpec
-	nodeConfig *model.NodeSpec
-	tls        kernel.TLSCert
+	users       []model.UserSpec
+	nodeConfig  *model.NodeSpec
+	tls         kernel.TLSCert
+	routeConfig []byte
+	hasRuleSets bool
 
 	// connTracker is our lightweight in-process byte/IP tracker.
 	// Created fresh on every Start (full restart).
 	// Survives Reload (hot-swap) since live connections persist.
-	connTracker *ConnTracker
+	connTracker  *ConnTracker
+	trafficCarry map[int][2]int64
+	retiring     map[*ConnTracker]chan struct{}
 
 	// speedLimitFunc resolves a user UUID to a *rate.Limiter.
 	// Set once by SetSpeedLimitFunc and forwarded to every new ConnTracker.
@@ -92,7 +96,10 @@ func (s *SingBox) Protocols() []string {
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.startLocked(nodeConfig, users, tls)
+}
 
+func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -138,10 +145,12 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.users = users
 	s.nodeConfig = nodeConfig
 	s.tls = tls
+	s.routeConfig, _ = json.Marshal(cfgMap["route"])
+	s.hasRuleSets = len(opts.Route.RuleSet) > 0
 
 	// Fresh tracker on full restart.
 	s.connTracker = NewConnTracker(0)
-	s.connTracker.SetUserMap(buildUserMap(users))
+	s.connTracker.SetUsers(users)
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
@@ -154,7 +163,23 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Recycle old instance in background — drain then close.
 	if oldBox != nil {
-		go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		if oldTracker != nil {
+			if s.retiring == nil {
+				s.retiring = make(map[*ConnTracker]chan struct{})
+			}
+			done := make(chan struct{})
+			s.retiring[oldTracker] = done
+			go func() {
+				recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+				s.mu.Lock()
+				s.foldTrackerLocked(oldTracker)
+				delete(s.retiring, oldTracker)
+				s.mu.Unlock()
+				close(done)
+			}()
+		} else {
+			go recycleOldBox(oldBox, oldCancel, oldCtx, nil)
+		}
 	}
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
@@ -189,9 +214,9 @@ func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context
 	nlog.Core().Debug("sing-box: old instance recycled")
 }
 
-// Reload hot-swaps the inbound users and routing rules without restarting the box.
-// Routes, outbounds, and the connTracker stay alive so in-flight connections
-// continue to be tracked correctly.
+// Reload hot-swaps inbound users and routes when safe. Changed rule-set routes
+// restart the box to avoid the Cedar router binding new rules to closed sets.
+// Unchanged routes retain the router and tracker for existing connections.
 func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -221,10 +246,20 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("router not available")
 	}
 
-	// Update routing rules
-	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
-	} else {
+	// The Cedar router starts replacement rules against its old rule-set map,
+	// then closes those sets. Skip unchanged routes; changed rule-set routes
+	// need a fresh box until the dependency fixes that initialization order.
+	routeConfig, _ := json.Marshal(cfgMap["route"])
+	if !bytes.Equal(s.routeConfig, routeConfig) {
+		if s.hasRuleSets || len(opts.Route.RuleSet) > 0 {
+			nlog.Core().Info("restarting sing-box for changed rule-set route")
+			s.stop()
+			return s.startLocked(nodeConfig, users, tls)
+		}
+		if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
+			return fmt.Errorf("routing reload: %w", err)
+		}
+		s.routeConfig = routeConfig
 		nlog.Core().Debug("sing-box routing reloaded")
 	}
 
@@ -304,7 +339,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	// Trackers remain registered on the Router (which survives ReloadUsers).
 	// Only update the user map — do NOT re-register or traffic is double-counted.
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUsers(users)
 	}
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
@@ -332,9 +367,58 @@ func (s *SingBox) registerTracker(ctx context.Context) {
 }
 
 func (s *SingBox) Stop() {
+	s.StopAndCollectTraffic()
+}
+
+func (s *SingBox) StopAndCollectTraffic() map[int][2]int64 {
+	s.mu.Lock()
+	s.stop()
+	var pending []<-chan struct{}
+	for _, done := range s.retiring {
+		pending = append(pending, done)
+	}
+	s.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stop()
+	traffic, _, _ := s.trafficLocked()
+	return traffic
+}
+
+func addTraffic(dst map[int][2]int64, src map[int][2]int64) {
+	for id, v := range src {
+		c := dst[id]
+		c[0] += v[0]
+		c[1] += v[1]
+		dst[id] = c
+	}
+}
+
+func (s *SingBox) foldTrackerLocked(ct *ConnTracker) {
+	if ct == nil {
+		return
+	}
+	if s.trafficCarry == nil {
+		s.trafficCarry = make(map[int][2]int64)
+	}
+	traffic, _, _ := ct.GetUserTraffic()
+	addTraffic(s.trafficCarry, traffic)
+}
+
+func (s *SingBox) trafficLocked() (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int) {
+	if s.connTracker != nil {
+		traffic, aliveIPs, connCount = s.connTracker.GetUserTraffic()
+	} else {
+		traffic = make(map[int][2]int64, len(s.trafficCarry))
+	}
+	addTraffic(traffic, s.trafficCarry)
+	for ct := range s.retiring {
+		retired, _, _ := ct.GetUserTraffic()
+		addTraffic(traffic, retired)
+	}
+	return traffic, aliveIPs, connCount
 }
 
 func (s *SingBox) stop() {
@@ -369,6 +453,8 @@ func (s *SingBox) stop() {
 		s.cancel = nil
 	}
 	s.ctx = nil
+	s.foldTrackerLocked(s.connTracker)
+	s.connTracker = nil
 }
 
 func (s *SingBox) IsRunning() bool {
@@ -435,13 +521,13 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, fmt.Errorf("not running")
 	}
 
-	existing := make(map[int]struct{}, len(s.users))
+	existing := make(map[string]struct{}, len(s.users))
 	for _, u := range s.users {
-		existing[u.ID] = struct{}{}
+		existing[u.UUID] = struct{}{}
 	}
 	var toAdd []model.UserSpec
 	for _, u := range users {
-		if _, dup := existing[u.ID]; !dup {
+		if _, dup := existing[u.UUID]; !dup {
 			toAdd = append(toAdd, u)
 		}
 	}
@@ -467,14 +553,14 @@ func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 		return 0, fmt.Errorf("not running")
 	}
 
-	removeSet := make(map[int]struct{}, len(users))
+	removeSet := make(map[string]struct{}, len(users))
 	for _, u := range users {
-		removeSet[u.ID] = struct{}{}
+		removeSet[u.UUID] = struct{}{}
 	}
 	var kept []model.UserSpec
 	removed := 0
 	for _, u := range s.users {
-		if _, rm := removeSet[u.ID]; rm {
+		if _, rm := removeSet[u.UUID]; rm {
 			removed++
 		} else {
 			kept = append(kept, u)
@@ -506,7 +592,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
-			s.connTracker.SetUserMap(buildUserMap(users))
+			s.connTracker.SetUsers(users)
 		}
 		s.users = users
 		return 0, 0, nil
@@ -606,7 +692,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUsers(users)
 	}
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
@@ -615,12 +701,17 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 // ─── Observability ──────────────────────────────────────────────────────────
 func (s *SingBox) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliveIPs map[int]map[string]bool, connCount int, err error) {
-	ct := s.connTrackerSafe()
-	if ct == nil {
-		return nil, nil, 0, nil
-	}
-	traffic, aliveIPs, connCount = ct.GetUserTraffic()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	traffic, aliveIPs, connCount = s.trafficLocked()
 	return traffic, aliveIPs, connCount, nil
+}
+
+func (s *SingBox) ClientAlive() map[int][]string {
+	if ct := s.connTrackerSafe(); ct != nil {
+		return ct.ClientAlive()
+	}
+	return nil
 }
 
 // CloseConnection force-closes a specific connection by its ID.

@@ -6,9 +6,16 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
+
+// AliveRefreshInterval bounds how long an unchanged, non-empty alive snapshot
+// may go unreported. The panel keeps device state for 300s, so steady
+// connections must be re-sent well inside that window or the panel forgets
+// them while they are still connected.
+const AliveRefreshInterval = 60 * time.Second
 
 // snapshot is an immutable point-in-time view of tracker state.
 // It is swapped atomically so readers never block writers.
@@ -49,19 +56,26 @@ type Tracker struct {
 	// Readers load this pointer without any lock.
 	live atomic.Pointer[snapshot]
 
-	// aliveIPsBuf is a reusable buffer for FlushAliveIPs output.
-	// Avoids allocating a new map+slice every 60s.
-	aliveIPsBuf map[int][]string
-
 	// lastAliveIPsHash detects changes to avoid duplicate reports.
 	lastAliveIPsHash string
+
+	// lastAliveFlush is when FlushAliveIPs last returned a snapshot.
+	lastAliveFlush time.Time
+
+	// forceAliveFlush makes the next FlushAliveIPs return the snapshot even if
+	// unchanged (set after a failed push).
+	forceAliveFlush bool
+
+	// now is the clock; replaceable in tests.
+	now        func() time.Time
+	lastSample time.Time
 }
 
 func New() *Tracker {
 	t := &Tracker{
 		lastSeen:       make(map[int][2]int64),
 		pendingTraffic: make(map[int][2]int64),
-		aliveIPsBuf:    make(map[int][]string),
+		now:            time.Now,
 	}
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
@@ -86,6 +100,10 @@ func (t *Tracker) Process(
 	defer t.mu.Unlock()
 
 	var cycleIn, cycleOut int64
+	now := t.now()
+	elapsed := now.Sub(t.lastSample)
+	first := t.lastSample.IsZero()
+	t.lastSample = now
 
 	for uid, cum := range cumTraffic {
 		prev := t.lastSeen[uid]
@@ -119,6 +137,13 @@ func (t *Tracker) Process(
 		online[uid] = len(ips)
 	}
 
+	// The first observation has no known sampling interval.
+	if first || elapsed <= 0 {
+		cycleIn, cycleOut = 0, 0
+	} else {
+		cycleIn = int64(float64(cycleIn) / elapsed.Seconds())
+		cycleOut = int64(float64(cycleOut) / elapsed.Seconds())
+	}
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
 		traffic:   copyTrafficMap(t.pendingTraffic),
@@ -159,43 +184,42 @@ func (t *Tracker) HasTraffic() bool {
 	return len(t.pendingTraffic) > 0
 }
 
-// FlushAliveIPs returns per-user alive IPs.
-// Reuses internal buffer. Returns nil if unchanged.
+// FlushAliveIPs returns per-user alive IPs as a freshly allocated map (callers
+// may hold it across goroutines). It returns nil when the snapshot is unchanged
+// since the last returned one, unless the snapshot is non-empty and
+// AliveRefreshInterval has elapsed, or a previous push failed. The periodic
+// re-send keeps the panel's TTL-based device state alive for steady
+// connections. An empty snapshot is only sent on change, so idle nodes do not
+// generate extra panel work.
 func (t *Tracker) FlushAliveIPs() map[int][]string {
 	s := t.live.Load()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// Calculate hash of current aliveIPs
 	currentHash := calcAliveIPsHash(s.aliveIPs)
+	now := t.now()
 
-	// If no changes, return nil to avoid duplicate reporting
-	if currentHash == t.lastAliveIPsHash {
+	changed := currentHash != t.lastAliveIPsHash
+	refreshDue := len(s.aliveIPs) > 0 && now.Sub(t.lastAliveFlush) >= AliveRefreshInterval
+	if !changed && !refreshDue && !t.forceAliveFlush {
 		return nil
 	}
 
 	t.lastAliveIPsHash = currentHash
+	t.lastAliveFlush = now
+	t.forceAliveFlush = false
 
-	// Clear old buffer entries.
-	for k := range t.aliveIPsBuf {
-		delete(t.aliveIPsBuf, k)
-	}
-
-	// Fill buffer from snapshot.
+	out := make(map[int][]string, len(s.aliveIPs))
 	for uid, ips := range s.aliveIPs {
-		buf := t.aliveIPsBuf[uid]
-		if buf == nil {
-			buf = make([]string, 0, len(ips))
-		}
-		buf = buf[:0]
+		list := make([]string, 0, len(ips))
 		for ip := range ips {
-			buf = append(buf, ip)
+			list = append(list, ip)
 		}
-		t.aliveIPsBuf[uid] = buf
+		out[uid] = list
 	}
 
-	return t.aliveIPsBuf
+	return out
 }
 
 // calcAliveIPsHash computes a deterministic hash for change detection.
@@ -243,29 +267,16 @@ func (t *Tracker) CurrentOnline() map[int]int {
 	return cp
 }
 
-// RestoreAliveIPs merges alive IPs back in (used when push to panel fails).
-// Note: this operates on the buffer, which will be overwritten next Process().
+// RestoreAliveIPs is called when a push carrying alive IPs failed. The panel
+// needs the current snapshot, not the failed one, so the next FlushAliveIPs is
+// forced to return the latest snapshot even if it has not changed since.
 func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
+	if data == nil {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for uid, ipList := range data {
-		ips := t.aliveIPsBuf[uid]
-		if ips == nil {
-			ips = make([]string, 0, len(ipList))
-		}
-		// Use map for O(n) dedup instead of O(n²) linear search
-		existMap := make(map[string]struct{}, len(ips)+len(ipList))
-		for _, existing := range ips {
-			existMap[existing] = struct{}{}
-		}
-		for _, ip := range ipList {
-			if _, exists := existMap[ip]; !exists {
-				ips = append(ips, ip)
-				existMap[ip] = struct{}{}
-			}
-		}
-		t.aliveIPsBuf[uid] = ips
-	}
+	t.forceAliveFlush = true
 }
 
 // LogStats logs current tracking statistics.
@@ -290,13 +301,13 @@ func (t *Tracker) TotalConnections() int64 {
 // InboundSpeed returns the last observed inbound (download) speed in bytes/second.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) InboundSpeed() int64 {
-	return t.live.Load().inSpeed / 10
+	return t.live.Load().inSpeed
 }
 
 // OutboundSpeed returns the last observed outbound (upload) speed in bytes/second.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) OutboundSpeed() int64 {
-	return t.live.Load().outSpeed / 10
+	return t.live.Load().outSpeed
 }
 
 // copyTrafficMap creates a shallow copy of the traffic map.

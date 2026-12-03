@@ -2,8 +2,11 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/traffic"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/go-viper/mapstructure/v2"
 )
@@ -91,8 +95,7 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("handshake status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("handshake status %d", resp.StatusCode)
 	}
 
 	var hs HandshakeResponse
@@ -106,7 +109,14 @@ func (c *Client) Handshake() (*HandshakeResponse, error) {
 // The optional metrics map allows the node to submit richer telemetry
 // (active connections, per-core CPU, GC stats, limiter hits, etc.)
 // without changing the core schema of status.
-func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online map[int]int,
+func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online map[int]int, clientAlive map[int][]string, clientSnapshot *devicereport.Snapshot,
+	cpu float64, mem, swap, disk [2]uint64,
+	metrics map[string]interface{},
+) error {
+	return c.ReportContext(context.Background(), traffic, alive, online, clientAlive, clientSnapshot, cpu, mem, swap, disk, metrics)
+}
+
+func (c *Client) ReportContext(ctx context.Context, traffic map[int][2]int64, alive map[int][]string, online map[int]int, clientAlive map[int][]string, clientSnapshot *devicereport.Snapshot,
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
@@ -153,6 +163,22 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 			onlineMapPool.Put(o)
 		}()
 	}
+	if clientAlive != nil {
+		a := aliveMapPool.Get().(map[string][]string)
+		for uid, devices := range clientAlive {
+			a[strconv.Itoa(uid)] = devices
+		}
+		payload["client_alive"] = a
+		if clientSnapshot != nil {
+			payload["client_snapshot"] = clientSnapshot
+		}
+		defer func() {
+			for k := range a {
+				delete(a, k)
+			}
+			aliveMapPool.Put(a)
+		}()
+	}
 
 	status := map[string]interface{}{
 		"cpu":  cpu,
@@ -166,7 +192,58 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		payload["metrics"] = metrics
 	}
 
-	return c.postJSON("/api/v2/server/report", payload)
+	return c.postJSONContext(ctx, "/api/v2/server/report", payload)
+}
+
+// ReportBatch uses a separate field so a legacy panel cannot charge the
+// counters and then respond without an acknowledgement.
+func (c *Client) ReportBatch(ctx context.Context, batch traffic.Batch) error {
+	payload := map[string]interface{}{"traffic_batch": batch}
+	c.injectAuth(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/report", body, "")
+	if err != nil {
+		return err
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Zolnit-Traffic-Ack") != batch.ID {
+		return fmt.Errorf("traffic batch not acknowledged (HTTP %d)", resp.StatusCode)
+	}
+	return nil
+}
+
+// BeginClientReportSession obtains the server-issued generation required for
+// authenticated custom-device snapshots. Legacy reporting never depends on it.
+func (c *Client) BeginClientReportSession(bootID string) (int64, error) {
+	payload := map[string]interface{}{"boot_id": bootID, "node_id": c.nodeID}
+	c.injectAuth(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, fmt.Errorf("marshal client report session: %w", err)
+	}
+	resp, err := c.doRequest("POST", "/api/v2/server/client-report-session", body, "")
+	if err != nil {
+		return 0, err
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("client report session status %d", resp.StatusCode)
+	}
+	var decoded struct {
+		Data struct {
+			Generation int64 `json:"generation"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		return 0, fmt.Errorf("decode client report session: %w", err)
+	}
+	if decoded.Data.Generation <= 0 || decoded.Data.Generation > 9007199254740991 {
+		return 0, fmt.Errorf("invalid client report generation")
+	}
+	return decoded.Data.Generation, nil
 }
 
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
@@ -227,8 +304,7 @@ func (c *Client) GetConfig() (*NodeConfig, error) {
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
 	var raw map[string]interface{}
@@ -265,8 +341,7 @@ func (c *Client) GetUsers() ([]User, error) {
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
 	var usersResp UsersResponse
@@ -330,8 +405,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("machine nodes status %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("machine nodes status %d", resp.StatusCode)
 	}
 
 	var out MachineNodesResponse
@@ -392,6 +466,10 @@ func (c *Client) authQuery() url.Values {
 
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
+	return c.postJSONContext(context.Background(), path, payload)
+}
+
+func (c *Client) postJSONContext(ctx context.Context, path string, payload map[string]interface{}) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -399,21 +477,27 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequest("POST", path, body, "")
+	resp, err := c.doRequestContext(ctx, "POST", path, body, "")
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 	c.apiSuccess.Add(1)
 	return nil
 }
 
 func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	return c.doRequestContext(context.Background(), method, path, body, ifNoneMatch)
+}
+
+func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -428,13 +512,14 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		bodyReader = bytes.NewReader(merged)
 	}
 
-	req, err := http.NewRequest(method, fullURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeErr(err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-ZolNit-Client-Devices", "1")
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
@@ -444,7 +529,7 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.apiFailure.Add(1)
-		return nil, err
+		return nil, sanitizeErr(err)
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
@@ -462,6 +547,70 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 func drainAndClose(body io.ReadCloser) {
 	io.CopyN(io.Discard, body, 512)
 	body.Close()
+}
+
+// sensitiveQueryParams are URL query keys whose values are credentials and must
+// never appear in logs (the panel token is passed in the query for GET auth).
+var sensitiveQueryParams = []string{"token"}
+
+// redactAuthParams rewrites credential query parameters in a URL to a fixed
+// placeholder. It is used to scrub the panel token out of request URLs before
+// they are logged (net/http embeds the full request URL in transport errors).
+func redactAuthParams(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid URL redacted]"
+	}
+	changed := u.User != nil
+	u.User = nil
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		u.RawQuery = "REDACTED"
+		return u.String()
+	}
+	for _, key := range sensitiveQueryParams {
+		for present := range q {
+			if strings.EqualFold(present, key) {
+				q.Set(present, "REDACTED")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// redactedError hides the sensitive text of an underlying error while keeping
+// the error chain reachable through Unwrap, so errors.Is (e.g. context.Canceled)
+// and errors.As still work. The scrubbed message is computed once at
+// construction from a copy, so the original (possibly shared) error object is
+// never modified.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// sanitizeErr scrubs the panel token from an error before it reaches a log sink.
+// GET requests carry the token in the query string, so a failed request yields a
+// *url.Error whose message contains the full URL (and token). Rather than mutate
+// that shared error, it is wrapped in a redactedError whose rendered message is
+// built from a scrubbed copy; the original chain stays reachable via Unwrap.
+func sanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		scrubbed := &url.Error{Op: urlErr.Op, URL: redactAuthParams(urlErr.URL), Err: urlErr.Err}
+		return &redactedError{msg: scrubbed.Error(), err: err}
+	}
+	return err
 }
 
 // APIMetrics holds aggregated API call statistics.

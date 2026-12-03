@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"net/url"
 	"strconv"
 	"sync/atomic"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/gorilla/websocket"
 )
@@ -203,6 +205,10 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	q := u.Query()
 	q.Set("token", w.token)
+	// Optional auth-query capability hints. Existing Workerman authentication
+	// ignores unknown query keys, so an older panel still accepts this socket.
+	q.Set("capabilities", "client_device_auth")
+	q.Set("client_device_auth", "1")
 	if w.cfg.MachineID > 0 {
 		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	} else {
@@ -210,14 +216,14 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "url", redactAuthParams(u.String()))
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
 	}
-	conn, _, err := dialer.DialContext(ctx, u.String(), nil)
+	conn, _, err := dialer.DialContext(ctx, u.String(), http.Header{"X-ZolNit-Client-Devices": []string{"1"}})
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return fmt.Errorf("dial: %w", sanitizeErr(err))
 	}
 	defer conn.Close()
 
@@ -228,16 +234,12 @@ func (w *WSClient) connect(ctx context.Context) error {
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
 
 	if firstMsg.Event == "error" {
-		var errData struct {
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
-			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
-		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		// The panel's error payload may echo credentials or other sensitive
+		// context, so it is never surfaced in the returned error.
+		return fmt.Errorf("auth failed")
 	}
 
 	if firstMsg.Event != "auth.success" {
@@ -274,7 +276,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 				}
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
@@ -316,7 +318,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			nlog.Core().Debug("ws send", "event", msg.Event, "bytes", len(msg.Data))
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -443,27 +445,38 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 }
 
 // SendDeviceReport sends local device snapshot to panel via WS.
-func (w *WSClient) SendDeviceReport(devices map[int][]string) {
-	w.SendDeviceReportForNode(0, devices)
+func (w *WSClient) SendDeviceReport(devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool {
+	return w.SendDeviceReportForNode(0, devices, clientAlive, snapshot)
 }
 
 // SendDeviceReportForNode sends a device report tagged with a specific node_id.
 // nodeID == 0 omits the field (legacy single-node mode).
-func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string) {
+func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool {
 	if !w.connected.Load() {
-		return
+		return false
 	}
 
-	var payload interface{}
-	if nodeID > 0 {
-		payload = map[string]interface{}{"node_id": nodeID, "devices": devices}
-	} else {
-		payload = devices
+	// Preserve the legacy single-node data shape until custom-device data is
+	// present. Old panels decode this raw userID -> IP-list map directly.
+	var payload interface{} = devices
+	if nodeID > 0 || clientAlive != nil || snapshot != nil {
+		wrapped := map[string]interface{}{"devices": devices}
+		if nodeID > 0 {
+			wrapped["node_id"] = nodeID
+		}
+		// Additive and credential-qualified: never place these IDs in devices.
+		if clientAlive != nil {
+			wrapped["client_alive"] = clientAlive
+		}
+		if snapshot != nil {
+			wrapped["client_snapshot"] = snapshot
+		}
+		payload = wrapped
 	}
 
 	d, err := json.Marshal(payload)
 	if err != nil {
-		return
+		return false
 	}
 	msg := wsMessage{
 		Event:     WSEventReportDevices,
@@ -473,8 +486,10 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 
 	select {
 	case w.writeCh <- msg:
+		return true
 	default:
 		nlog.Core().Warn("ws write channel full, skipping device report")
+		return false
 	}
 }
 

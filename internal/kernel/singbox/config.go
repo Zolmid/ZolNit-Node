@@ -430,9 +430,13 @@ func mergeCustomSingboxRoute(cfg M, customRoute map[string]any) {
 }
 
 func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	listenIP := nc.ListenIP
+	if listenIP == "" {
+		listenIP = "::"
+	}
 	base := M{
 		"tag":         nc.Protocol + "-in",
-		"listen":      "::",
+		"listen":      listenIP,
 		"listen_port": nc.ServerPort,
 	}
 

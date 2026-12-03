@@ -2,7 +2,9 @@ package controlplane
 
 import (
 	"context"
+	"github.com/cedar2025/xboard-node/internal/traffic"
 
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/model"
 )
 
@@ -49,20 +51,23 @@ type Snapshot struct {
 }
 
 type ReportPayload struct {
-	Traffic map[int][2]int64
-	Alive   map[int][]string
-	Online  map[int]int
-	CPU     float64
-	Mem     [2]uint64
-	Swap    [2]uint64
-	Disk    [2]uint64
-	Metrics map[string]interface{}
+	Context        context.Context
+	Traffic        map[int][2]int64
+	Alive          map[int][]string
+	Online         map[int]int
+	ClientAlive    map[int][]string
+	ClientSnapshot *devicereport.Snapshot
+	CPU            float64
+	Mem            [2]uint64
+	Swap           [2]uint64
+	Disk           [2]uint64
+	Metrics        map[string]interface{}
 }
 
 type PushClient interface {
 	Run(ctx context.Context)
 	IsConnected() bool
-	SendDeviceReport(devices map[int][]string)
+	SendDeviceReport(devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool
 }
 
 type Source interface {
@@ -75,8 +80,10 @@ type Source interface {
 }
 
 type Sink interface {
+	ReportBatch(context.Context, traffic.Batch) error
 	Report(payload ReportPayload) error
-	ReportDevices(push PushClient, devices map[int][]string)
+	ReportDevices(push PushClient, devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool
+	BeginClientReportSession(bootID string) (int64, error)
 	SupportsReporting() bool
 	SupportsDeviceReports() bool
 }

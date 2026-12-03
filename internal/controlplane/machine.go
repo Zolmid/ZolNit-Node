@@ -3,8 +3,10 @@ package controlplane
 import (
 	"context"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/traffic"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/devicereport"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
@@ -109,9 +111,12 @@ func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, ctx.Err()
 	default:
 	}
-	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
+	var nodeSpec *model.NodeSpec
+	if configSnapshot != nil {
+		nodeSpec, err = model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
+		}
 	}
 	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
 }
@@ -125,18 +130,26 @@ func (p *MachinePanelControlPlane) Discover(
 	return nil, nil
 }
 
+func (p *MachinePanelControlPlane) ReportBatch(ctx context.Context, batch traffic.Batch) error {
+	return p.client.ReportBatch(ctx, batch)
+}
+
 func (p *MachinePanelControlPlane) Report(payload ReportPayload) error {
-	return p.client.Report(
-		payload.Traffic, payload.Alive, payload.Online,
+	return p.client.ReportContext(payload.Context,
+		payload.Traffic, payload.Alive, payload.Online, payload.ClientAlive, payload.ClientSnapshot,
 		payload.CPU, payload.Mem, payload.Swap, payload.Disk,
 		payload.Metrics,
 	)
 }
 
-func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string) {
+func (p *MachinePanelControlPlane) BeginClientReportSession(bootID string) (int64, error) {
+	return p.client.BeginClientReportSession(bootID)
+}
+func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[int][]string, clientAlive map[int][]string, snapshot *devicereport.Snapshot) bool {
 	if push != nil {
-		push.SendDeviceReport(devices)
+		return push.SendDeviceReport(devices, clientAlive, snapshot)
 	}
+	return false
 }
 
 func (p *MachinePanelControlPlane) Metrics() APIMetrics {
