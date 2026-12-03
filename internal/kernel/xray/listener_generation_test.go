@@ -19,6 +19,7 @@ import (
 
 func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
 		if _, err := io.Copy(w, r.Body); err != nil {
 			t.Errorf("loopback response: %v", err)
 		}
@@ -46,6 +47,19 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 			}
 			t.Cleanup(x.Stop)
 
+			waitForRetirement := func(generation *trafficGeneration) {
+				t.Helper()
+				// The old listener may still own a share of the port on Linux.
+				// The next transfer must exercise the replacement generation.
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-generation.done:
+				case <-timer.C:
+					t.Fatal("old listener did not retire after the transfer finished")
+				}
+			}
+
 			var last [2]int64
 			transfer := func(size int) {
 				t.Helper()
@@ -68,34 +82,53 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer response.Body.Close()
 				body, err := io.ReadAll(response.Body)
-				if err != nil || !bytes.Equal(body, payload) {
+				closeErr := response.Body.Close()
+				if err != nil || response.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
 					t.Fatalf("echo status %d, length %d, error %v", response.StatusCode, len(body), err)
 				}
-				traffic, _, _, err := x.GetUserTraffic(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				if closeErr != nil {
+					t.Fatal(closeErr)
 				}
-				got := traffic[1]
-				if got[0]-last[0] < int64(size) || got[1]-last[1] < int64(size) {
-					t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+
+				// Linux's splice path records downstream bytes when the copy ends.
+				// Reading the full HTTP body can finish before that accounting update.
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					traffic, _, _, err := x.GetUserTraffic(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := traffic[1]
+					if got[0]-last[0] >= int64(size) && got[1]-last[1] >= int64(size) {
+						last = got
+						return
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+					case <-ticker.C:
+					}
 				}
-				last = got
 			}
 			transfer(16 * 1024)
-			first := x.instance
+			first := x.currentTraffic
 			next := *node
 			next.Host = "fixture.example"
-			if err := x.Reload(&next, users, kernel.TLSCert{}); err != nil || x.instance == first {
+			if err := x.Reload(&next, users, kernel.TLSCert{}); err != nil || x.currentTraffic == first {
 				t.Fatalf("config did not replace listener: %v", err)
 			}
+			waitForRetirement(first)
 			transfer(32 * 1024)
-			second := x.instance
+			second := x.currentTraffic
 			users = []model.UserSpec{{ID: 1, UUID: "replacement"}}
-			if _, _, err := x.UpdateUsers(users); err != nil || x.instance == second {
+			if _, _, err := x.UpdateUsers(users); err != nil || x.currentTraffic == second {
 				t.Fatalf("user update did not replace listener: %v", err)
 			}
+			waitForRetirement(second)
 			transfer(8 * 1024)
 			if got := x.StopAndCollectTraffic()[1]; got != last {
 				t.Fatalf("shutdown counters %v; last sample %v", got, last)
