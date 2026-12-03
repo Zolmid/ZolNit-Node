@@ -19,6 +19,7 @@ import (
 
 func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
 		if _, err := io.Copy(w, r.Body); err != nil {
 			t.Errorf("loopback response: %v", err)
 		}
@@ -68,20 +69,37 @@ func TestPasswordListenerTrafficAcrossReload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer response.Body.Close()
 				body, err := io.ReadAll(response.Body)
-				if err != nil || !bytes.Equal(body, payload) {
+				closeErr := response.Body.Close()
+				if err != nil || response.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
 					t.Fatalf("echo status %d, length %d, error %v", response.StatusCode, len(body), err)
 				}
-				traffic, _, _, err := x.GetUserTraffic(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				if closeErr != nil {
+					t.Fatal(closeErr)
 				}
-				got := traffic[1]
-				if got[0]-last[0] < int64(size) || got[1]-last[1] < int64(size) {
-					t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+
+				// Linux's splice path records downstream bytes when the copy ends.
+				// Reading the full HTTP body can finish before that accounting update.
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					traffic, _, _, err := x.GetUserTraffic(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := traffic[1]
+					if got[0]-last[0] >= int64(size) && got[1]-last[1] >= int64(size) {
+						last = got
+						return
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("%d bytes echoed but cumulative counters changed from %v to %v", size, last, got)
+					case <-ticker.C:
+					}
 				}
-				last = got
 			}
 			transfer(16 * 1024)
 			first := x.instance
