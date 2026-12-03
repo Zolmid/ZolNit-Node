@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"sort"
 	"sync"
 	"sync/atomic"
 	_ "unsafe"
@@ -217,15 +216,10 @@ func (d *LimitDispatcher) ResetConns() {
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 // Traffic bytes are intentionally left to xray's built-in stats pipeline.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
+	aliveIPs = make(map[int]map[string]bool)
 	d.mu.RLock()
 	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
-	d.mu.RUnlock()
-
-	aliveIPs = make(map[int]map[string]bool)
-
-	// Collect IPs from limited users (under RLock snapshot).
-	for email, ipsMap := range limitedIPs {
+	for email, ipsMap := range d.limitedIPs {
 		uid := emailToUID[email]
 		if uid == 0 {
 			continue
@@ -238,6 +232,7 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 			aliveIPs[uid] = ipSet
 		}
 	}
+	d.mu.RUnlock()
 
 	// Collect IPs from unlimited users (lock-free).
 	d.unlimitedIPs.Range(func(key, value interface{}) bool {
@@ -271,91 +266,59 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 // Slow path: limited users use RWMutex with deterministic IP ordering.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
 	d.mu.RLock()
-	limit, hasLimit := d.deviceLimits[email]
-	d.mu.RUnlock()
-
-	// Fast path: no device limit — use lock-free sync.Map.
-	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
-		return false
-	}
-
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
+	limit := d.deviceLimits[email]
+	if !isTCP {
+		blocked := exceedsDeviceLimit(d.limitedIPs[email], sourceIP, limit)
 		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
+		return blocked
 	}
 	d.mu.RUnlock()
 
-	// Over limit — need write lock for deterministic check.
+	if limit <= 0 {
+		d.addUnlimitedConn(email, sourceIP)
+		return false
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
+	limit = d.deviceLimits[email]
+	if limit <= 0 {
+		d.addUnlimitedConn(email, sourceIP)
+		return false
+	}
+	ips := d.limitedIPs[email]
+	if exceedsDeviceLimit(ips, sourceIP, limit) {
+		return true
+	}
 	if ips == nil {
 		ips = make(map[string]int)
 		d.limitedIPs[email] = ips
 	}
+	ips[sourceIP]++
+	return false
+}
 
-	if ips[sourceIP] > 0 {
-		if isTCP {
-			ips[sourceIP]++
-		}
+func (d *LimitDispatcher) addUnlimitedConn(email, sourceIP string) {
+	counter, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+	refcount, _ := counter.(*ipCounter).ips.LoadOrStore(sourceIP, &atomic.Int64{})
+	refcount.(*atomic.Int64).Add(1)
+}
+
+func exceedsDeviceLimit(ips map[string]int, sourceIP string, limit int) bool {
+	if limit <= 0 || ips[sourceIP] > 0 || len(ips) < limit {
 		return false
 	}
 
-	if len(ips) < limit {
-		if isTCP {
-			ips[sourceIP]++
-		}
-		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(ips)+1)
+	lower := 0
 	for ip := range ips {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			if isTCP {
-				ips[sourceIP]++
+		if ip < sourceIP {
+			lower++
+			if lower == limit {
+				return true
 			}
-			return false
 		}
 	}
-	return true
+	return false
 }
 
 // delConn decrements the IP refcount when a connection closes.
