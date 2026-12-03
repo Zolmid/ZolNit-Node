@@ -2,127 +2,153 @@ name: CI
 
 on:
   push:
-    branches: [main, master, dev]
-    tags: ["v*"]
   pull_request:
-    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  GOFLAGS: -mod=readonly
+  BUILD_TAGS: with_quic with_utls with_wireguard with_acme with_clash_api
 
 jobs:
-  test:
-    name: Test
+  format:
+    name: Go format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: '1.25.7'
-          cache: true
-
-      - name: Run tests
-        run: make test
-
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    needs: test
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25.7'
-          cache: true
-
-      - name: Build
-        env:
-          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
+          go-version-file: go.mod
+          cache: false
+      - name: Go format
+        shell: bash
         run: |
-          if [ "${{ matrix.goarch }}" = "amd64" ]; then
-            make build-linux
-          else
-            make build-linux-arm64
+          unformatted=$(git ls-files -z '*.go' | xargs -0 -r gofmt -l --)
+          if [[ -n "$unformatted" ]]; then
+            printf 'Unformatted Go files:\n%s\n' "$unformatted"
+            exit 1
           fi
 
-      - name: Upload xboard-node artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: xboard-node-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: xboard-node-${{ matrix.goos }}-${{ matrix.goarch }}
-
-      - name: Upload xbctl artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: xbctl-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: xbctl-${{ matrix.goos }}-${{ matrix.goarch }}
-
-  build-docker:
-    name: Build & Push Docker Image
+  quality:
+    name: Modules, vet and tests
     runs-on: ubuntu-latest
-    needs: test
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push
-        uses: docker/build-push-action@v5
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          context: .
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/cedar2025/xboard-node:latest
-            ghcr.io/cedar2025/xboard-node:${{ github.sha }}
-            ${{ startsWith(github.ref, 'refs/tags/') && format('ghcr.io/cedar2025/xboard-node:{0}', github.ref_name) || '' }}
+          go-version-file: go.mod
+          cache: true
+      - name: Verify downloaded modules
+        run: go mod download && go mod verify
+      - name: Vet
+        run: go vet -tags "$BUILD_TAGS" ./...
+      - name: Test
+        run: go test -tags "$BUILD_TAGS" -count=1 ./...
+      - name: Race test
+        run: go test -race -tags "$BUILD_TAGS" -count=1 ./...
+      - name: Check module files unchanged
+        run: git diff --exit-code -- go.mod go.sum
 
-  release:
-    name: Release
+  workflow-lint:
+    name: Workflow lint
     runs-on: ubuntu-latest
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/dev'
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          merge-multiple: true
-          path: dist
-      - name: Release
-        uses: softprops/action-gh-release@v2
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
-          make_latest: ${{ startsWith(github.ref, 'refs/tags/') }}
-          files: |
-            dist/xboard-node-linux-amd64
-            dist/xboard-node-linux-arm64
-            dist/xbctl-linux-amd64
-            dist/xbctl-linux-arm64
+          go-version-file: go.mod
+          cache: false
+      - name: Install pinned actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Lint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint" -color
+
+  build:
+    name: Build linux/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build both binaries
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          target=build-linux
+          if [[ "$ARCH" == arm64 ]]; then
+            target=build-linux-arm64
+          fi
+          make "$target" VERSION="$GITHUB_SHA" BUILD_TIME="$(git log -1 --format=%cI)"
+          file "xboard-node-linux-$ARCH" "xbctl-linux-$ARCH"
+          sha256sum "xboard-node-linux-$ARCH" "xbctl-linux-$ARCH"
+      - name: Verify version commands
+        if: matrix.arch == 'amd64'
+        run: |
+          ./xboard-node-linux-amd64 -v
+          ./xbctl-linux-amd64 version
+
+  vulnerability-scan:
+    name: Advisory scan (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install pinned govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+      - name: Scan reachable vulnerabilities
+        run: |
+          scan_status=0
+          "$(go env GOPATH)/bin/govulncheck" -tags "$BUILD_TAGS" ./... || scan_status=$?
+          if [[ "$scan_status" == 3 ]]; then
+            echo '::warning::govulncheck reported reachable advisories. Review the scan log.'
+            echo 'govulncheck reported reachable advisories. Review the advisory scan log.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$scan_status"
+
+  gate:
+    name: CI Gate
+    if: always()
+    needs: [format, quality, workflow-lint, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require all validation jobs to succeed
+        env:
+          FORMAT: ${{ needs.format.result }}
+          QUALITY: ${{ needs.quality.result }}
+          LINT: ${{ needs.workflow-lint.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          printf 'format=%s quality=%s workflow-lint=%s build=%s\n' "$FORMAT" "$QUALITY" "$LINT" "$BUILD"
+          [[ "$FORMAT" == success && "$QUALITY" == success && "$LINT" == success && "$BUILD" == success ]]

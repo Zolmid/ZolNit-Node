@@ -12,48 +12,9 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 - Deploy modes: node mode, machine mode, standalone mode
 - Multi-instance: single process binding multiple panels / nodes
 
-## Install
+## 开发与贡献
 
-### Docker
-
-```bash
-docker run -d --restart=always --network=host \
-  -e apiHost=https://panel.com -e apiKey=TOKEN -e nodeID=1 \
-  ghcr.io/cedar2025/xboard-node:latest
-```
-
-### Docker Compose
-
-```bash
-git clone -b compose --depth 1 https://github.com/cedar2025/xboard-node.git
-cd xboard-node
-vim config/config.yml   # set panel.url / token / node_id
-docker compose up -d
-```
-
-### Installer (Linux systemd)
-
-```bash
-# Node mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
-
-# Machine mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
-
-## xbctl
-
-Run `xbctl` after installation for help. Common commands:
-
-```bash
-xbctl list                          # list all instances
-xbctl status                        # running status
-xbctl bind add-node --panel URL --token TOKEN --node-id 1
-xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
-xbctl bind remove-node --panel URL --node-id 1
-xbctl service restart
-```
+本仓库目前只提供本地构建和只读 CI 验证，不自动发布镜像或部署。请先阅读 [本地开发指南](DEVELOPMENT.md) 和 [贡献指南](CONTRIBUTING.md)。`install.sh`、`xbctl upgrade` 和上游镜像指向上游发布源，不能作为本仓库的发布或生产部署依据。
 
 ## Configuration
 
